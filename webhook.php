@@ -4,7 +4,9 @@ declare(strict_types=1);
 const LOG_DIR  = __DIR__ . '/logs';
 const LOG_FILE = LOG_DIR . '/telemetry.log';
 const CSV_LOG_FILE = LOG_DIR . '/telemetry.csv';
+const BREWFATHER_STATE_FILE = LOG_DIR . '/brewfather-state.json';
 const LOG_RETENTION_SECONDS = 7 * 24 * 60 * 60;
+const BREWFATHER_MIN_INTERVAL_SECONDS = 15 * 60;
 
 header('Content-Type: application/json');
 
@@ -31,6 +33,135 @@ function signingSecret(): ?string
     }
 
     return null;
+}
+
+function brewfatherStreamUrl(): ?string
+{
+    $url = getenv('BREWFATHER_STREAM_URL');
+    if (is_string($url) && $url !== '') {
+        return $url;
+    }
+
+    $configFile = __DIR__ . '/config.php';
+    if (is_file($configFile)) {
+        $config = require $configFile;
+        if (is_array($config) && !empty($config['brewfather_stream_url'])) {
+            return (string) $config['brewfather_stream_url'];
+        }
+    }
+
+    return null;
+}
+
+function forwardToBrewfather(array $entry, string $url): string
+{
+    $measurementTime = strtotime($entry['timestamp']);
+    if ($measurementTime === false || $measurementTime > time()) {
+        return 'invalid_timestamp';
+    }
+
+    $stateHandle = fopen(BREWFATHER_STATE_FILE, 'c+');
+    if ($stateHandle === false) {
+        return 'state_error';
+    }
+
+    if (!flock($stateHandle, LOCK_EX)) {
+        fclose($stateHandle);
+        return 'state_error';
+    }
+
+    rewind($stateHandle);
+    $stateContents = stream_get_contents($stateHandle);
+    if ($stateContents === false) {
+        flock($stateHandle, LOCK_UN);
+        fclose($stateHandle);
+        return 'state_error';
+    }
+
+    $state = $stateContents === '' ? [] : json_decode($stateContents, true);
+    if (
+        !is_array($state)
+        || ($stateContents !== '' && (
+            !isset($state['timestamp'], $state['sent_at'])
+            || !is_int($state['timestamp'])
+            || !is_int($state['sent_at'])
+        ))
+    ) {
+        flock($stateHandle, LOCK_UN);
+        fclose($stateHandle);
+        return 'state_error';
+    }
+
+    if (
+        isset($state['timestamp'], $state['sent_at'])
+        && (
+            $measurementTime < (int) $state['timestamp'] + BREWFATHER_MIN_INTERVAL_SECONDS
+            || time() < (int) $state['sent_at'] + BREWFATHER_MIN_INTERVAL_SECONDS
+        )
+    ) {
+        flock($stateHandle, LOCK_UN);
+        fclose($stateHandle);
+        return 'interval_not_elapsed';
+    }
+
+    $brewfatherPayload = [
+        'name'             => $entry['name'],
+        'temp'             => (float) $entry['temperature'],
+        'temp_unit'        => 'C',
+        'gravity'          => (float) $entry['gravity'],
+        'gravity_unit'     => 'SG',
+        'gravity_velocity' => (float) $entry['gravity_velocity'],
+        'battery'          => (float) $entry['battery'],
+        'rssi'             => (float) $entry['rssi'],
+    ];
+
+    $body = json_encode($brewfatherPayload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    if ($body === false || !function_exists('curl_init')) {
+        flock($stateHandle, LOCK_UN);
+        fclose($stateHandle);
+        return 'request_error';
+    }
+
+    $curl = curl_init($url);
+    if ($curl === false) {
+        flock($stateHandle, LOCK_UN);
+        fclose($stateHandle);
+        return 'request_error';
+    }
+
+    curl_setopt_array($curl, [
+        CURLOPT_POST           => true,
+        CURLOPT_POSTFIELDS     => $body,
+        CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 5,
+        CURLOPT_TIMEOUT        => 10,
+    ]);
+
+    $response = curl_exec($curl);
+    $status = (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
+    curl_close($curl);
+
+    if ($response === false || $status < 200 || $status >= 300) {
+        flock($stateHandle, LOCK_UN);
+        fclose($stateHandle);
+        return 'request_error';
+    }
+
+    $newState = json_encode([
+        'timestamp' => $measurementTime,
+        'sent_at'   => time(),
+    ]);
+    $saved = $newState !== false
+        && ftruncate($stateHandle, 0)
+        && rewind($stateHandle)
+        && fwrite($stateHandle, $newState) === strlen($newState)
+        && fflush($stateHandle);
+
+    flock($stateHandle, LOCK_UN);
+    fclose($stateHandle);
+
+    return $saved ? 'sent' : 'state_error';
 }
 
 function isValidSignature(string $body, string $timestamp, string $signature, string $secret): bool
@@ -205,4 +336,23 @@ if (!writeCsvLog($entry)) {
     respond(500, ['error' => 'Cannot write CSV log']);
 }
 
-respond(200, ['status' => 'ok']);
+$brewfatherUrl = brewfatherStreamUrl();
+if ($brewfatherUrl === null) {
+    respond(200, ['status' => 'ok', 'brewfather' => 'not_configured']);
+}
+
+$forwardStatus = forwardToBrewfather($entry, $brewfatherUrl);
+if ($forwardStatus === 'invalid_timestamp') {
+    respond(400, ['error' => 'Invalid telemetry timestamp; data was stored but not forwarded']);
+}
+if ($forwardStatus === 'state_error') {
+    respond(500, ['error' => 'Data was stored but Brewfather forwarding state could not be read or saved']);
+}
+if ($forwardStatus === 'request_error') {
+    respond(502, ['error' => 'Data was stored but Brewfather forwarding failed']);
+}
+
+respond(200, [
+    'status' => 'ok',
+    'brewfather' => $forwardStatus,
+]);
