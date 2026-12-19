@@ -1,0 +1,123 @@
+<?php
+declare(strict_types=1);
+
+const LOG_DIR  = __DIR__ . '/logs';
+const LOG_FILE = LOG_DIR . '/telemetry.log';
+
+header('Content-Type: application/json');
+
+function respond(int $status, array $body): void
+{
+    http_response_code($status);
+    echo json_encode($body);
+    exit;
+}
+
+function signingSecret(): ?string
+{
+    $secret = getenv('RAPT_SIGNING_SECRET');
+    if (is_string($secret) && $secret !== '') {
+        return $secret;
+    }
+
+    $configFile = __DIR__ . '/config.php';
+    if (is_file($configFile)) {
+        $config = require $configFile;
+        if (is_array($config) && !empty($config['signing_secret'])) {
+            return (string) $config['signing_secret'];
+        }
+    }
+
+    return null;
+}
+
+function isValidSignature(string $body, string $timestamp, string $signature, string $secret): bool
+{
+    if ($timestamp === '' || $signature === '') {
+        return false;
+    }
+
+    $digest = hash_hmac('sha256', $timestamp . '.' . $body, $secret);
+    return hash_equals($digest, strtolower($signature));
+}
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    header('Allow: POST');
+    respond(405, ['error' => 'Method not allowed']);
+}
+
+$secret = signingSecret();
+if ($secret === null) {
+    respond(500, ['error' => 'Signing secret not configured']);
+}
+
+$raw = file_get_contents('php://input');
+if ($raw === false) {
+    $raw = '';
+}
+
+if (!isValidSignature(
+    $raw,
+    $_SERVER['HTTP_X_RAPT_TIMESTAMP'] ?? '',
+    $_SERVER['HTTP_X_RAPT_SIGNATURE'] ?? '',
+    $secret
+)) {
+    respond(401, ['error' => 'Invalid signature']);
+}
+
+$payload = json_decode($raw, true);
+
+if (!is_array($payload)) {
+    respond(400, ['error' => 'Invalid JSON']);
+}
+
+if (($payload['event'] ?? null) !== 'telemetry') {
+    respond(400, ['error' => 'Unsupported event']);
+}
+
+foreach (['deviceId', 'deviceType', 'name', 'timestamp'] as $field) {
+    if (!isset($payload[$field]) || !is_string($payload[$field])) {
+        respond(400, ['error' => "Missing or invalid field: $field"]);
+    }
+}
+
+$data = $payload['data'] ?? null;
+if (!is_array($data)) {
+    respond(400, ['error' => 'Missing or invalid field: data']);
+}
+
+// $metrics = [];
+// foreach (['temperature', 'gravity', 'gravity_velocity', 'battery', 'rssi'] as $field) {
+//     if (!isset($data[$field]) || !is_numeric($data[$field])) {
+//         respond(400, ['error' => "Missing or invalid field: data.$field"]);
+//     }
+//     $metrics[$field] = $data[$field] + 0;
+// }
+
+$metrics = [
+    'temperature'      => floatval(number_format($data['temperature'], 3)),
+    'gravity'          => floatval(number_format($data['gravity'], 3)), 
+    'gravity_velocity' => floatval(number_format($data['gravity_velocity'], 3)), 
+    'battery'          => floatval(number_format($data['battery'], 3)), 
+    'rssi'             => floatval(number_format($data['rssi'], 3))
+];
+
+if (!is_dir(LOG_DIR) && !mkdir(LOG_DIR, 0775, true) && !is_dir(LOG_DIR)) {
+    respond(500, ['error' => 'Cannot create log directory']);
+}
+
+$entry = [
+    'received_at' => gmdate('Y-m-d\TH:i:s\Z'),
+    'timestamp'   => $payload['timestamp'],
+    'deviceId'    => $payload['deviceId'],
+    'deviceType'  => $payload['deviceType'],
+    'name'        => $payload['name'],
+] + $metrics;
+
+$line = json_encode($entry, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . PHP_EOL;
+
+if (file_put_contents(LOG_FILE, $line, FILE_APPEND | LOCK_EX) === false) {
+    respond(500, ['error' => 'Cannot write log']);
+}
+
+respond(200, ['status' => 'ok']);
