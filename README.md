@@ -83,7 +83,9 @@ De header `X-RAPT-Signature` wordt gecontroleerd als **HMAC-SHA256 over de ruwe 
 
 ## Logformaat
 
-`logs/telemetry.log` bevat één JSON-object per regel:
+`logs/telemetry.log` bevat één JSON-object per regel. Elke meting wordt ook als CSV-regel opgeslagen in `logs/telemetry.csv`, met een header en dezelfde velden. Bij elke nieuwe meting worden CSV-regels ouder dan zeven dagen verwijderd; zonder nieuwe metingen vindt die opruiming niet plaats. De JSON-log blijft ongewijzigd.
+
+Voorbeeldregel uit `logs/telemetry.log`:
 
 ```json
 {"received_at":"2026-12-18T14:41:11Z","timestamp":"2026-12-13T13:03:23.459Z","deviceId":"78-e3-6d-3c-a3-f4_HASH0E3AFD3A","deviceType":"PillHydrometer","name":"Yellow Pill","temperature":16.25,"gravity":1.4716,"gravity_velocity":-2.401,"battery":48.816,"rssi":-65}
