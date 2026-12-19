@@ -25,11 +25,6 @@ PHP-endpoint dat telemetrie van een RAPT Pill Hydrometer (via een RAPT *Data Str
    ```nginx
    location ~ ^/(config\.php|config\.example\.php|logs/) { deny all; }
    ```
-5. Stel de Brewfather Custom Stream-URL in met de environment variable `BREWFATHER_STREAM_URL` of met `brewfather_stream_url` in `config.php`. Gebruik de volledige URL die Brewfather voor je Custom Stream geeft. Laat de instelling leeg om alleen lokaal te loggen.
-
-Na het succesvol opslaan van zowel de JSON- als CSV-log wordt de meting naar Brewfather gestuurd. Het endpoint zet `temperature` om naar `temp` (°C) en `gravity` naar `gravity` (SG), en stuurt daarnaast naam, gravity velocity, batterij en RSSI mee. Een verzending vindt alleen plaats als zowel de meettijd als de daadwerkelijke verzendtijd minstens 15 minuten na de vorige succesvolle verzending liggen. Metingen binnen die grens worden wel opgeslagen maar niet doorgestuurd; een volgende meting kan weer worden doorgestuurd zodra de grens is verstreken.
-
-Responses bevatten `brewfather: "sent"`, `"interval_not_elapsed"` of `"not_configured"`. Bij een mislukte Brewfather-aanroep antwoordt het endpoint met `502`; de meting is dan al lokaal opgeslagen. De webserver moet schrijfrechten hebben op `logs/`, waar ook de laatste succesvolle Brewfather-verzending wordt bijgehouden.
 
 ## RAPT instellen
 
@@ -80,12 +75,11 @@ De header `X-RAPT-Signature` wordt gecontroleerd als **HMAC-SHA256 over de ruwe 
 
 | Status | Betekenis |
 |---|---|
-| `200` | Meting gelogd; `brewfather` geeft `sent`, `interval_not_elapsed` of `not_configured` aan |
+| `200` | `{"status":"ok"}`: meting gelogd |
 | `400` | Ongeldige JSON, onbekend event of ontbrekend/ongeldig veld |
 | `401` | Ontbrekende of ongeldige signature |
 | `405` | Geen `POST`-verzoek |
-| `500` | Signing secret niet ingesteld of log-/Brewfather-status niet schrijfbaar |
-| `502` | Meting lokaal opgeslagen, maar Brewfather-forwarding mislukt |
+| `500` | Signing secret niet ingesteld of log niet schrijfbaar |
 
 ## Logformaat
 
