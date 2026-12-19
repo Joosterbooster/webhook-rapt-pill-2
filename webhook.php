@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 const LOG_DIR  = __DIR__ . '/logs';
 const LOG_FILE = LOG_DIR . '/telemetry.log';
+const CSV_LOG_FILE = LOG_DIR . '/telemetry.csv';
+const LOG_RETENTION_SECONDS = 7 * 24 * 60 * 60;
 
 header('Content-Type: application/json');
 
@@ -39,6 +41,85 @@ function isValidSignature(string $body, string $timestamp, string $signature, st
 
     $digest = hash_hmac('sha256', $timestamp . '.' . $body, $secret);
     return hash_equals($digest, strtolower($signature));
+}
+
+function writeCsvLog(array $entry): bool
+{
+    $handle = fopen(CSV_LOG_FILE, 'c+');
+    if ($handle === false) {
+        return false;
+    }
+
+    if (!flock($handle, LOCK_EX)) {
+        fclose($handle);
+        return false;
+    }
+
+    $cutoff = time() - LOG_RETENTION_SECONDS;
+    $rows = [];
+    $header = array_keys($entry);
+    $hasHeader = false;
+    rewind($handle);
+
+    while (($row = fgetcsv($handle, null, ',', '"', '')) !== false) {
+        if ($row === $header) {
+            if ($hasHeader) {
+                flock($handle, LOCK_UN);
+                fclose($handle);
+                return false;
+            }
+            $hasHeader = true;
+            continue;
+        }
+
+        if (!$hasHeader) {
+            flock($handle, LOCK_UN);
+            fclose($handle);
+            return false;
+        }
+
+        if (count($row) !== count($entry)) {
+            flock($handle, LOCK_UN);
+            fclose($handle);
+            return false;
+        }
+
+        $row = array_combine(array_keys($entry), $row);
+        if ($row === false) {
+            flock($handle, LOCK_UN);
+            fclose($handle);
+            return false;
+        }
+
+        $receivedAt = strtotime($row['received_at']);
+        if ($receivedAt === false) {
+            flock($handle, LOCK_UN);
+            fclose($handle);
+            return false;
+        }
+
+        if ($receivedAt >= $cutoff) {
+            $rows[] = $row;
+        }
+    }
+
+    if (!ftruncate($handle, 0) || !rewind($handle)) {
+        flock($handle, LOCK_UN);
+        fclose($handle);
+        return false;
+    }
+
+    $success = fputcsv($handle, $header, ',', '"', '') !== false;
+    foreach ($rows as $row) {
+        $success = $success && fputcsv($handle, array_values($row), ',', '"', '') !== false;
+    }
+    $success = $success && fputcsv($handle, array_values($entry), ',', '"', '') !== false;
+    $success = $success && fflush($handle);
+
+    flock($handle, LOCK_UN);
+    fclose($handle);
+
+    return $success;
 }
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
@@ -118,6 +199,10 @@ $line = json_encode($entry, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . P
 
 if (file_put_contents(LOG_FILE, $line, FILE_APPEND | LOCK_EX) === false) {
     respond(500, ['error' => 'Cannot write log']);
+}
+
+if (!writeCsvLog($entry)) {
+    respond(500, ['error' => 'Cannot write CSV log']);
 }
 
 respond(200, ['status' => 'ok']);
