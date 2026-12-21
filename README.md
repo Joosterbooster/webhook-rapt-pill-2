@@ -7,7 +7,8 @@ PHP-endpoint dat telemetrie van een RAPT Pill Hydrometer (via een RAPT *Data Str
 | Bestand | Doel |
 |---|---|
 | `webhook.php` | Het endpoint |
-| `config.example.php` | Voorbeeldconfiguratie voor het signing secret |
+| `brewfather.php` | Cron-script dat de laatste meting doorstuurt naar Brewfather |
+| `config.example.php` | Voorbeeldconfiguratie voor het signing secret en Brewfather |
 | `.htaccess` | Blokkeert directe toegang tot `config.php` (Apache) |
 | `logs/.htaccess` | Blokkeert directe toegang tot de logs (Apache) |
 
@@ -92,6 +93,48 @@ Voorbeeldregel uit `logs/telemetry.log`:
 ```
 
 `received_at` is het moment van ontvangst (UTC); `timestamp` is de tijd die RAPT meestuurt.
+
+## Doorsturen naar Brewfather
+
+`brewfather.php` leest de laatste regel uit `logs/telemetry.log`. Staat de combinatie `timestamp` + `deviceId` nog niet in `logs/brewfather_sent.csv`, dan wordt de meting als JSON gepost naar de Brewfather Custom Stream. De structuur blijft zoals ontvangen; alleen `temp` (kopie van `temperature`) wordt toegevoegd, omdat Brewfather alleen dat veld als temperatuur herkent. Na een succesvolle verzending (HTTP 2xx) wordt een regel toegevoegd aan `logs/brewfather_sent.csv`:
+
+```csv
+sent_at,timestamp,deviceId,name,http_status
+2026-12-21T15:15:00Z,2026-12-21T15:03:23.459Z,78-e3-6d-3c-a3-f4_HASH0E3AFD3A,"Yellow Pill",200
+```
+
+Mislukt de verzending, dan wordt niets opgeslagen en probeert de volgende run het opnieuw.
+
+### Instellen
+
+1. Zet in Brewfather **Settings → Power-ups → Custom Stream** aan en kopieer de URL.
+2. Vul `brewfather_stream_url` in `config.php` in (of environment variable `BREWFATHER_STREAM_URL`).
+3. Optioneel: vul `cron_token` in (of `CRON_TOKEN`) als de cron-job het script via HTTP aanroept.
+4. Vereist de PHP-extensie `curl`.
+
+### Cron-job
+
+Brewfather negeert metingen die vaker dan eens per 15 minuten per apparaatnaam binnenkomen. Draai de cron-job daarom niet vaker dan elke 15 minuten:
+
+```cron
+*/15 * * * * php /pad/naar/brewfather.php
+```
+
+of via HTTP:
+
+```cron
+*/15 * * * * curl -s "https://<jouw-domein>/brewfather.php?token=<cron_token>"
+```
+
+Antwoorden (JSON; via CLI is de exitcode `1` bij een fout):
+
+| Status | Betekenis |
+|---|---|
+| `200` | `sent`, `already sent` of `no data` |
+| `401` | Ongeldige `token` |
+| `409` | Er draait al een andere run |
+| `500` | Configuratie ontbreekt of logbestand niet lees-/schrijfbaar |
+| `502` | Brewfather weigerde de meting |
 
 ## Lokaal testen
 
